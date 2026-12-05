@@ -1,0 +1,661 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bouquet Garden</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #111; overflow: hidden; font-family: Georgia, "Times New Roman", serif; }
+  canvas { display: block; width: 100vw; height: 100vh; }
+  video { display: none; }
+  #status {
+    position: fixed; z-index: 1; top: 16px; left: 50%; transform: translateX(-50%);
+    max-width: calc(100vw - 32px); padding: 8px 14px; border-radius: 999px;
+    color: #fff; background: rgba(17, 17, 17, .65); font-size: 14px;
+    text-align: center; pointer-events: none;
+  }
+</style>
+</head>
+<body>
+<video id="video" playsinline muted></video>
+<canvas id="c"></canvas>
+
+<div id="status" role="status">Starting camera…</div>
+
+<script type="module">
+import { FaceDetector, HandLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+
+/* ---------- setup ---------- */
+const video  = document.getElementById("video");
+const canvas = document.getElementById("c");
+const ctx    = canvas.getContext("2d");
+const statusEl = document.getElementById("status");
+let W = 0, H = 0;
+
+function resize() {
+  const dpr = window.devicePixelRatio || 1;
+  W = innerWidth; H = innerHeight;
+  canvas.width = W * dpr; canvas.height = H * dpr;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+addEventListener("resize", resize);
+resize();
+
+/* ---------- tunables (play with these!) ---------- */
+const TOUCH_ON  = 0.22; // thumb-to-fingertip contact, relative to palm size
+const TOUCH_OFF = 0.34; // release threshold to avoid jitter
+const FIST_CLOSE_DELAY = 120;
+const FIST_OPEN_DELAY = 160;
+const MAX_PLANTED   = 90;
+
+const FINGER_FLOWERS = [
+  { tip: 8, type: "calla", color: "#d8dfb2" },
+  { tip: 12, type: "yellow", color: "#ffd26e" },
+  { tip: 16, type: "vividBlue", color: "#67a9ed" },
+  { tip: 20, type: "lily", color: "#ffb8dc" },
+];
+const HAND_CONNECTIONS = [
+  [0, 1], [1, 2], [2, 3], [3, 4],
+  [0, 5], [5, 6], [6, 7], [7, 8],
+  [5, 9], [9, 10], [10, 11], [11, 12],
+  [9, 13], [13, 14], [14, 15], [15, 16],
+  [13, 17], [17, 18], [18, 19], [19, 20], [0, 17],
+];
+const STEMS   = ["#f7a8c4", "#a8d8f7", "#c3eea0", "#f7e39a", "#cdb0f7", "#9ff0dc"];
+const PAPERS  = ["#f6e7d8", "#e9dcf5", "#dcefe6", "#fbe0e6"];
+const RIBBONS = ["#e05a7a", "#7a9de0", "#e0b85a", "#9a6fd0"];
+
+/* ---------- helpers ---------- */
+const dist  = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+const pick  = arr => arr[Math.floor(Math.random() * arr.length)];
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+const lerp  = (a, b, k) => a + (b - a) * k;
+
+/* ---------- 1. load the hand and face models + camera ---------- */
+let landmarker, faceDetector;
+let faceDetections = [];
+let lastFaceDetection = -Infinity;
+
+async function startCamera() {
+  try {
+    video.srcObject = await navigator.mediaDevices.getUserMedia({
+      video: { width: 1280, height: 720, facingMode: "user" } });
+    await video.play();
+    requestAnimationFrame(loop);
+
+    statusEl.textContent = "Loading gesture tracking…";
+    const fileset = await FilesetResolver.forVisionTasks(
+      "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
+    [landmarker, faceDetector] = await Promise.all([
+      HandLandmarker.createFromOptions(fileset, {
+        baseOptions: {
+          modelAssetPath: "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
+          delegate: "GPU",
+        },
+        runningMode: "VIDEO",
+        numHands: 1,
+        minHandDetectionConfidence: 0.75,
+        minHandPresenceConfidence: 0.75,
+        minTrackingConfidence: 0.75,
+      }),
+      FaceDetector.createFromOptions(fileset, {
+        baseOptions: {
+          modelAssetPath: "https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/1/blaze_face_short_range.tflite",
+        },
+        runningMode: "VIDEO",
+        minDetectionConfidence: 0.6,
+      }),
+    ]);
+    statusEl.textContent = "Touch thumb to a fingertip to bloom; close your fist to gather.";
+  } catch (err) {
+    console.error(err);
+    statusEl.textContent = "Couldn't start: " + err.message;
+  }
+}
+
+/* The video is drawn "cover" style and mirrored, so landmarks need the same mapping. */
+function videoRect() {
+  const vw = video.videoWidth || 1280, vh = video.videoHeight || 720;
+  const s = Math.max(W / vw, H / vh);
+  const w = vw * s, h = vh * s;
+  return { x: (W - w) / 2, y: (H - h) / 2, w, h };
+}
+const toScreen = (p, r) => ({ x: r.x + (1 - p.x) * r.w, y: r.y + p.y * r.h });
+
+/* ---------- 2. hand tracking + gesture detection ---------- */
+const hand = { visible: false, x: 0, y: 0, fist: false, points: null };
+const fingerTouches = [false, false, false, false];
+let fistCandidateSince = null;
+let openCandidateSince = null;
+let lastVideoTime = -1;
+
+function track(now) {
+  if (!landmarker || !faceDetector) return;
+  if (video.currentTime === lastVideoTime) return;
+  lastVideoTime = video.currentTime;
+
+  const lm = landmarker.detectForVideo(video, now).landmarks?.[0];
+  if (now - lastFaceDetection >= 100) {
+    faceDetections = faceDetector.detectForVideo(video, now).detections || [];
+    lastFaceDetection = now;
+  }
+  const faceBounds = faceDetections.map(detection => detection.boundingBox).filter(Boolean);
+  const faceContainsHand = lm && faceBounds.some(box => {
+    const left = box.originX / video.videoWidth;
+    const top = box.originY / video.videoHeight;
+    const right = left + box.width / video.videoWidth;
+    const bottom = top + box.height / video.videoHeight;
+    return [lm[0], lm[9]].some(point =>
+      point.x >= left && point.x <= right && point.y >= top && point.y <= bottom);
+  });
+  if (!lm || faceContainsHand) {
+    fingerTouches.fill(false);
+    fistCandidateSince = null;
+    openCandidateSince = null;
+    if (hand.fist) { hand.fist = false; onFistEnd(); }
+    hand.visible = false;
+    hand.points = null;
+    return;
+  }
+  const r = videoRect();
+  const points = lm.map(p => toScreen(p, r));
+  hand.points = points;
+  const thumb = points[4], wrist = points[0], palm = points[9];
+  if (!hand.visible) { hand.x = palm.x; hand.y = palm.y; }
+  hand.x = lerp(hand.x, palm.x, 0.5);
+  hand.y = lerp(hand.y, palm.y, 0.5);
+  hand.visible = true;
+
+  const palmSize = Math.max(1, dist(wrist, palm));
+  const curledFingers = [[8, 6], [12, 10], [16, 14], [20, 18]]
+    .filter(([tip, joint]) => dist(points[tip], wrist) < dist(points[joint], wrist) * 0.95).length;
+  if (!hand.fist && curledFingers >= 3) {
+    fistCandidateSince ??= now;
+    if (now - fistCandidateSince >= FIST_CLOSE_DELAY) {
+      hand.fist = true;
+      fistCandidateSince = null;
+      onFistStart();
+    }
+  } else {
+    fistCandidateSince = null;
+  }
+  if (hand.fist && curledFingers <= 1) {
+    openCandidateSince ??= now;
+    if (now - openCandidateSince >= FIST_OPEN_DELAY) {
+      hand.fist = false;
+      openCandidateSince = null;
+      onFistEnd();
+    }
+  } else {
+    openCandidateSince = null;
+  }
+
+  if (held || hand.fist || curledFingers >= 3) {
+    fingerTouches.fill(false);
+  } else {
+    FINGER_FLOWERS.forEach((flower, i) => {
+      const finger = points[flower.tip];
+      const touch = dist(thumb, finger) / palmSize;
+      if (!fingerTouches[i] && touch < TOUCH_ON) {
+        fingerTouches[i] = true;
+        plant((thumb.x + finger.x) / 2, (thumb.y + finger.y) / 2, flower);
+      } else if (fingerTouches[i] && touch > TOUCH_OFF) {
+        fingerTouches[i] = false;
+      }
+    });
+  }
+}
+
+/* ---------- 3. flowers ---------- */
+const flowers = [];   // every flower, planted or in a bunch
+const bunches = [];   // { flowers, tie, held, paper, ribbon }
+let held = null;      // the bouquet currently being carried in a fist
+
+function plant(x, topY, flower) {
+  const planted = flowers.filter(f => f.state === "planted");
+  if (planted.length >= MAX_PLANTED) flowers.splice(flowers.indexOf(planted[0]), 1);
+  flowers.push({
+    state: "planted", bunch: null,
+    baseX: x, len: clamp(H - topY + (Math.random() * 80 - 40), 80, H * 0.85),
+    grow: 0, phase: Math.random() * Math.PI * 2,
+    type: flower.type, color: pick(STEMS), size: 26 + Math.random() * 12,
+    leaf: Math.random() < 0.35,
+    head: { x, y: H }, base: { x, y: H + 10 },
+  });
+}
+
+/* ---------- 4. fist gathering ---------- */
+function onFistStart() {
+  const planted = flowers.filter(f => f.state === "planted");
+  if (!planted.length) return;
+  const b = {
+    flowers: [], tie: { x: hand.x, y: hand.y }, paper: pick(PAPERS), ribbon: pick(RIBBONS),
+  };
+  b.held = true;
+  for (const f of planted) addToBunch(b, f);
+  bunches.push(b);
+  held = b;
+  sparkle(hand.x, hand.y, 14);
+}
+
+function addToBunch(b, f) {
+  f.state = "bunch"; f.bunch = b;
+  b.flowers.splice(Math.floor(Math.random() * (b.flowers.length + 1)), 0, f);
+  sparkle(f.head.x, f.head.y, 5);
+}
+
+function onFistEnd() {
+  if (!held) return;
+  held.held = false;
+  held = null;
+}
+
+/* ---------- 5. bouquet layout: stems meet at the tie, heads fan out ---------- */
+function layoutBunch(b, t) {
+  const n = b.flowers.length;
+  const spread = Math.min(1.7, 0.24 * (n - 1));
+  b.flowers.forEach((f, i) => {
+    const u = n === 1 ? 0 : i / (n - 1) - 0.5;
+    const a = -Math.PI / 2 + u * spread + Math.sin(t * 1.3 + f.phase) * 0.03;
+    const len = 105 + (i % 3) * 22 + Math.min(n, 14) * 3;
+    f.tHead = { x: b.tie.x + Math.cos(a) * len, y: b.tie.y + Math.sin(a) * len };
+    f.tBase = { x: b.tie.x - Math.cos(a) * 70,  y: b.tie.y - Math.sin(a) * 70 };
+  });
+}
+
+/* ---------- particles & butterflies ---------- */
+const sparks = [];
+function sparkle(x, y, count) {
+  for (let i = 0; i < count; i++) sparks.push({
+    x, y, vx: (Math.random() - 0.5) * 160, vy: -Math.random() * 140 - 20, life: 1,
+    ch: Math.random() < 0.5 ? "✨" : "✦", size: 12 + Math.random() * 10 });
+}
+const butterflies = Array.from({ length: 6 }, () => ({
+  x: Math.random(), y: Math.random() * 0.6 + 0.1, phase: Math.random() * 10, speed: 0.02 + Math.random() * 0.03 }));
+
+/* ---------- update ---------- */
+function update(dt, t) {
+  // A closed fist gathers everything and carries the bouquet.
+  if (held) {
+    held.tie.x = lerp(held.tie.x, hand.x, 0.35);
+    held.tie.y = lerp(held.tie.y, hand.y, 0.35);
+  }
+
+  for (const b of bunches) layoutBunch(b, t);
+
+  for (const f of flowers) {
+    if (f.state === "planted") {
+      f.grow = Math.min(1, f.grow + dt * 0.9);
+      const e = 1 - Math.pow(1 - f.grow, 3);
+      const sway = Math.sin(t * 1.5 + f.phase) * 8 * e;
+      f.tHead = { x: f.baseX + sway, y: H - f.len * e };
+      f.tBase = { x: f.baseX, y: H + 10 };
+    }
+    f.head.x = lerp(f.head.x, f.tHead.x, 0.22); f.head.y = lerp(f.head.y, f.tHead.y, 0.22);
+    f.base.x = lerp(f.base.x, f.tBase.x, 0.22); f.base.y = lerp(f.base.y, f.tBase.y, 0.22);
+  }
+
+  for (const s of sparks) { s.x += s.vx * dt; s.y += s.vy * dt; s.vy += 200 * dt; s.life -= dt * 1.3; }
+  for (let i = sparks.length - 1; i >= 0; i--) if (sparks[i].life <= 0) sparks.splice(i, 1);
+  for (const b of butterflies) { b.x += b.speed * dt; if (b.x > 1.05) b.x = -0.05; }
+}
+
+/* ---------- draw ---------- */
+function drawStem(f) {
+  ctx.strokeStyle = f.color; ctx.lineWidth = 3; ctx.lineCap = "round";
+  ctx.beginPath();
+  ctx.moveTo(f.base.x, f.base.y);
+  ctx.quadraticCurveTo(f.base.x + (f.head.x - f.base.x) * 0.2, (f.base.y + f.head.y) / 2, f.head.x, f.head.y);
+  ctx.stroke();
+  if (f.leaf) {
+    ctx.font = "16px serif";
+    ctx.fillText("🌿", lerp(f.base.x, f.head.x, 0.55), lerp(f.base.y, f.head.y, 0.55));
+  }
+}
+function drawHead(f) {
+  drawIllustratedFlower(f.type, f.head.x, f.head.y, f.size * 0.52);
+}
+function drawIllustratedFlower(type, x, y, radius) {
+  if (type === "calla") {
+    drawCallaLily(x, y, radius);
+    return;
+  }
+
+  const styles = {
+    lily: {
+      petals: 6, length: 1.48, width: 0.44,
+      tip: "#e991b7", middle: "#f7d5e1", base: "#ed9fbe", edge: "#d3618d",
+      wash: "rgba(219, 91, 143, .24)", center: "#c94f80",
+    },
+    yellow: {
+      petals: 5, length: 1.3, width: 0.72,
+      tip: "#ffd955", middle: "#fff1ad", base: "#ffc944", edge: "#e6a92d",
+      wash: "rgba(238, 166, 35, .2)", center: "#a93226",
+    },
+    vividBlue: {
+      petals: 5, length: 1.34, width: 0.7,
+      tip: "#1681d8", middle: "#d9f1fb", base: "#42a5e8", edge: "#2376bd",
+      wash: "rgba(23, 106, 197, .28)", center: "#267ab9",
+    },
+  };
+  const style = styles[type];
+  if (!style) return;
+
+  ctx.save();
+  for (let i = 0; i < style.petals; i++) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(i * Math.PI * 2 / style.petals);
+    ctx.beginPath();
+    ctx.moveTo(-radius * 0.12, radius * 0.08);
+    ctx.bezierCurveTo(
+      -radius * style.width * 0.7, -radius * 0.18,
+      -radius * style.width, -radius * style.length * 0.68,
+      -radius * style.width * 0.12, -radius * style.length
+    );
+    ctx.bezierCurveTo(
+      radius * style.width * 0.28, -radius * (style.length + 0.1),
+      radius * style.width * 1.08, -radius * style.length * 0.63,
+      radius * style.width * 0.57, -radius * 0.22
+    );
+    ctx.quadraticCurveTo(radius * 0.24, radius * 0.02, -radius * 0.12, radius * 0.08);
+    ctx.closePath();
+    const wash = ctx.createLinearGradient(0, -radius * style.length, 0, radius * 0.12);
+    wash.addColorStop(0, style.tip);
+    wash.addColorStop(0.52, style.middle);
+    wash.addColorStop(1, style.base);
+    ctx.fillStyle = wash;
+    ctx.globalAlpha = i % 2 ? 0.88 : 0.98;
+    ctx.fill();
+
+    ctx.save();
+    ctx.clip();
+    const texture = ctx.createRadialGradient(0, -radius * 0.6, radius * 0.04, 0, -radius * 0.55, radius * 1.1);
+    texture.addColorStop(0, "rgba(255,255,255,.32)");
+    texture.addColorStop(0.65, style.wash);
+    texture.addColorStop(1, "rgba(255,255,255,0)");
+    ctx.fillStyle = texture;
+    ctx.fillRect(-radius * 1.2, -radius * 1.55, radius * 2.4, radius * 1.8);
+
+    ctx.strokeStyle = style.wash;
+    ctx.lineWidth = Math.max(0.8, radius * 0.055);
+    for (let vein = -1; vein <= 1; vein++) {
+      ctx.beginPath();
+      ctx.moveTo(0, -radius * 0.08);
+      ctx.quadraticCurveTo(radius * vein * 0.19, -radius * 0.65, radius * vein * 0.22, -radius * style.length * 0.85);
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    ctx.strokeStyle = style.edge;
+    ctx.lineWidth = Math.max(1, radius * 0.08);
+    ctx.stroke();
+    if (type === "lily") {
+      ctx.fillStyle = "rgba(205, 72, 131, .72)";
+      for (const [spotX, spotY] of [[-0.14, -0.56], [0.14, -0.7], [0.02, -0.82]]) {
+        ctx.beginPath();
+        ctx.ellipse(radius * spotX, radius * spotY, radius * 0.07, radius * 0.11, 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+    ctx.restore();
+  }
+
+  ctx.lineCap = "round";
+  if (type === "yellow") {
+    ctx.strokeStyle = "rgba(255, 255, 235, .95)";
+    ctx.lineWidth = Math.max(1, radius * 0.08);
+    for (let i = 0; i < 7; i++) {
+      const angle = i * Math.PI * 2 / 7;
+      ctx.beginPath();
+      ctx.moveTo(x + Math.cos(angle) * radius * 0.09, y + Math.sin(angle) * radius * 0.09);
+      ctx.lineTo(x + Math.cos(angle) * radius * 0.48, y + Math.sin(angle) * radius * 0.48);
+      ctx.stroke();
+    }
+    for (let i = 0; i < 10; i++) {
+      const angle = i * Math.PI * 2 / 10;
+      ctx.beginPath();
+      ctx.arc(x + Math.cos(angle) * radius * 0.23, y + Math.sin(angle) * radius * 0.23, radius * 0.075, 0, Math.PI * 2);
+      ctx.fillStyle = i % 2 ? "#b53928" : "#d24a2d";
+      ctx.fill();
+    }
+  } else if (type === "vividBlue" || type === "lily") {
+    const count = type === "lily" ? 3 : 5;
+    ctx.strokeStyle = type === "lily" ? "#8f4c64" : "#194e87";
+    ctx.fillStyle = type === "lily" ? "#c94f80" : "#123e78";
+    ctx.lineWidth = Math.max(1, radius * 0.07);
+    for (let i = 0; i < count; i++) {
+      const angle = -Math.PI / 2 + (i - (count - 1) / 2) * 0.28;
+      const endX = x + Math.cos(angle) * radius * 0.68;
+      const endY = y + Math.sin(angle) * radius * 0.68;
+      ctx.beginPath();
+      ctx.moveTo(x, y);
+      ctx.quadraticCurveTo(x + Math.cos(angle) * radius * 0.32 - radius * 0.12, y + Math.sin(angle) * radius * 0.32, endX, endY);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.ellipse(endX, endY, radius * 0.09, radius * 0.14, angle, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  } else {
+    for (let i = 0; i < 12; i++) {
+      const angle = i * Math.PI * 2 / 12;
+      ctx.beginPath();
+      ctx.ellipse(x + Math.cos(angle) * radius * 0.17, y + Math.sin(angle) * radius * 0.17, radius * 0.06, radius * 0.09, angle, 0, Math.PI * 2);
+      ctx.fillStyle = i % 2 ? "#d48345" : "#f2bc71";
+      ctx.fill();
+    }
+  }
+  ctx.beginPath();
+  ctx.arc(x, y, radius * 0.12, 0, Math.PI * 2);
+  ctx.fillStyle = style.center;
+  ctx.fill();
+  ctx.restore();
+}
+function drawCallaLily(x, y, radius) {
+  ctx.save();
+  ctx.translate(x, y);
+
+  ctx.beginPath();
+  ctx.moveTo(-radius * 0.2, radius * 0.82);
+  ctx.bezierCurveTo(-radius * 0.75, radius * 0.55, -radius * 1.02, -radius * 0.12, -radius * 0.72, -radius * 0.68);
+  ctx.bezierCurveTo(-radius * 0.45, -radius * 1.2, radius * 0.26, -radius * 1.45, radius * 0.92, -radius * 1.58);
+  ctx.bezierCurveTo(radius * 0.72, -radius * 0.98, radius * 1.02, -radius * 0.24, radius * 0.56, radius * 0.49);
+  ctx.bezierCurveTo(radius * 0.34, radius * 0.83, radius * 0.06, radius * 0.97, -radius * 0.2, radius * 0.82);
+  ctx.closePath();
+
+  const petal = ctx.createLinearGradient(-radius, -radius, radius, radius);
+  petal.addColorStop(0, "#e5e9d2");
+  petal.addColorStop(0.28, "#fffef5");
+  petal.addColorStop(0.72, "#fffdf3");
+  petal.addColorStop(1, "#dce6c5");
+  ctx.fillStyle = petal;
+  ctx.fill();
+  ctx.strokeStyle = "rgba(151, 167, 127, .75)";
+  ctx.lineWidth = Math.max(1, radius * 0.075);
+  ctx.stroke();
+
+  ctx.save();
+  ctx.clip();
+  const wash = ctx.createRadialGradient(-radius * 0.2, radius * 0.32, radius * 0.04, 0, 0, radius * 1.25);
+  wash.addColorStop(0, "rgba(192, 202, 139, .62)");
+  wash.addColorStop(0.35, "rgba(239, 237, 199, .25)");
+  wash.addColorStop(0.72, "rgba(255, 255, 255, .16)");
+  wash.addColorStop(1, "rgba(255, 255, 255, 0)");
+  ctx.fillStyle = wash;
+  ctx.fillRect(-radius * 1.1, -radius * 1.7, radius * 2.2, radius * 2.7);
+
+  ctx.beginPath();
+  ctx.moveTo(-radius * 0.22, radius * 0.76);
+  ctx.quadraticCurveTo(-radius * 0.62, radius * 0.2, -radius * 0.35, -radius * 0.34);
+  ctx.strokeStyle = "rgba(187, 194, 151, .48)";
+  ctx.lineWidth = Math.max(1, radius * 0.08);
+  ctx.stroke();
+  ctx.restore();
+
+  ctx.beginPath();
+  ctx.moveTo(-radius * 0.25, radius * 0.78);
+  ctx.quadraticCurveTo(-radius * 0.04, radius * 0.97, radius * 0.25, radius * 0.77);
+  ctx.quadraticCurveTo(radius * 0.08, radius * 0.63, -radius * 0.25, radius * 0.78);
+  ctx.fillStyle = "#83a951";
+  ctx.fill();
+
+  ctx.beginPath();
+  ctx.moveTo(-radius * 0.04, radius * 0.48);
+  ctx.quadraticCurveTo(radius * 0.08, -radius * 0.12, radius * 0.35, -radius * 0.88);
+  ctx.strokeStyle = "#d59436";
+  ctx.lineWidth = Math.max(2, radius * 0.19);
+  ctx.lineCap = "round";
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(radius * 0.06, radius * 0.28);
+  ctx.quadraticCurveTo(radius * 0.18, -radius * 0.12, radius * 0.38, -radius * 0.72);
+  ctx.strokeStyle = "rgba(255, 215, 113, .75)";
+  ctx.lineWidth = Math.max(1, radius * 0.055);
+  ctx.stroke();
+
+  ctx.restore();
+}
+function drawHandGuides() {
+  if (!hand.visible || !hand.points || hand.fist) return;
+  const thumb = hand.points[4], wrist = hand.points[0];
+
+  ctx.save();
+  ctx.beginPath();
+  HAND_CONNECTIONS.forEach(([start, end]) => {
+    ctx.moveTo(hand.points[start].x, hand.points[start].y);
+    ctx.lineTo(hand.points[end].x, hand.points[end].y);
+  });
+  ctx.strokeStyle = "rgba(255, 255, 255, .95)";
+  ctx.lineWidth = 2.5;
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+  ctx.shadowColor = "rgba(0, 0, 0, .8)";
+  ctx.shadowBlur = 5;
+  ctx.stroke();
+  ctx.shadowBlur = 0;
+  for (const point of hand.points) {
+    ctx.beginPath();
+    ctx.arc(point.x, point.y, 2.2, 0, Math.PI * 2);
+    ctx.fillStyle = "#fff";
+    ctx.fill();
+  }
+  ctx.restore();
+
+  FINGER_FLOWERS.forEach((flower, i) => {
+    const tip = hand.points[flower.tip];
+    const touching = fingerTouches[i];
+    ctx.save();
+
+    ctx.beginPath();
+    ctx.moveTo(thumb.x, thumb.y);
+    ctx.lineTo(tip.x, tip.y);
+    ctx.setLineDash(touching ? [] : [6, 5]);
+    ctx.lineWidth = touching ? 3.5 : 1.5;
+    ctx.strokeStyle = "#fff";
+    ctx.shadowColor = "rgba(0, 0, 0, .8)";
+    ctx.shadowBlur = 4;
+    ctx.globalAlpha = touching ? 1 : 0.72;
+    ctx.stroke();
+    ctx.shadowBlur = 0;
+    ctx.setLineDash([]);
+
+    const fingerLength = Math.max(1, dist(wrist, tip));
+    const labelX = tip.x + (tip.x - wrist.x) / fingerLength * 34;
+    const labelY = tip.y + (tip.y - wrist.y) / fingerLength * 34;
+    const labelWidth = 34;
+    const x = clamp(labelX, labelWidth / 2 + 6, W - labelWidth / 2 - 6);
+    const y = clamp(labelY, 18, H - 18);
+
+    ctx.globalAlpha = 1;
+    ctx.fillStyle = touching ? flower.color : "rgba(14, 31, 35, .88)";
+    ctx.strokeStyle = flower.color;
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.roundRect(x - labelWidth / 2, y - 13, labelWidth, 26, 13);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = "#fff";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    drawIllustratedFlower(flower.type, x, y, 8);
+    ctx.restore();
+  });
+}
+function drawWrap(b) {
+  const n = b.flowers.length, w = 38 + Math.min(n, 14) * 5;
+  const { x, y } = b.tie;
+  ctx.fillStyle = b.paper; ctx.globalAlpha = 0.95;
+  ctx.beginPath();
+  ctx.moveTo(x - w, y - 50); ctx.lineTo(x + w, y - 50); ctx.lineTo(x + 10, y + 95); ctx.lineTo(x - 10, y + 95);
+  ctx.closePath(); ctx.fill();
+  ctx.globalAlpha = 1;
+  ctx.strokeStyle = "rgba(0,0,0,.12)"; ctx.lineWidth = 1.5; ctx.stroke();
+  // ribbon bow
+  ctx.fillStyle = b.ribbon;
+  ctx.beginPath(); ctx.ellipse(x - 16, y + 18, 16, 9, -0.4, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.ellipse(x + 16, y + 18, 16, 9,  0.4, 0, Math.PI * 2); ctx.fill();
+  ctx.fillRect(x - 6, y + 12, 12, 12);
+  ctx.fillRect(x - 10, y + 22, 5, 26); ctx.fillRect(x + 5, y + 22, 5, 22);
+}
+
+function draw(t) {
+  const r = videoRect();
+  ctx.save(); ctx.translate(W, 0); ctx.scale(-1, 1);       // mirror like a selfie
+  ctx.drawImage(video, r.x, r.y, r.w, r.h);
+  ctx.restore();
+
+  ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  drawHandGuides();
+
+  for (const b of butterflies) {
+    ctx.font = "22px serif";
+    ctx.fillText("🦋", b.x * W, (b.y + Math.sin(t * 2 + b.phase) * 0.03) * H);
+  }
+
+  const planted = flowers.filter(f => f.state === "planted");
+  planted.forEach(drawStem);
+  planted.forEach(drawHead);
+
+  for (const b of bunches) {
+    b.flowers.forEach(drawStem);
+    drawWrap(b);
+    b.flowers.forEach(drawHead);
+  }
+
+  for (const s of sparks) {
+    ctx.globalAlpha = Math.max(0, s.life); ctx.font = `${s.size}px serif`; ctx.fillStyle = "#fff6c8";
+    ctx.fillText(s.ch, s.x, s.y);
+  }
+  ctx.globalAlpha = 1;
+
+  // cursor
+  if (hand.visible) {
+    ctx.beginPath(); ctx.arc(hand.x, hand.y, hand.fist ? 7 : 14, 0, Math.PI * 2);
+    ctx.lineWidth = 2; ctx.strokeStyle = "#fff"; ctx.fillStyle = "rgba(255,255,255,.85)";
+    hand.fist ? ctx.fill() : ctx.stroke();
+  }
+
+  // message
+  const biggest = Math.max(0, ...bunches.map(b => b.flowers.length));
+  const msg = planted.length > 25 ? "Your garden is blooming." : "";
+  if (msg) {
+    ctx.font = "italic 34px Georgia, serif"; ctx.fillStyle = "#fff";
+    ctx.shadowColor = "rgba(0,0,0,.35)"; ctx.shadowBlur = 10;
+    ctx.fillText(msg, W / 2, 60);
+    ctx.shadowBlur = 0;
+  }
+}
+
+/* ---------- main loop ---------- */
+let lastT = performance.now();
+function loop(now) {
+  const dt = Math.min(0.05, (now - lastT) / 1000); lastT = now;
+  track(now);
+  update(dt, now / 1000);
+  draw(now / 1000);
+  requestAnimationFrame(loop);
+}
+startCamera();
+</script>
+</body>
+</html>
